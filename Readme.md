@@ -1,152 +1,253 @@
-# Raycaster
+# DOOM-Style Raycaster in C
 
-DOOM-style raycaster rendered as ASCII, in C.
+A real-time raycasting engine — walk through a 2‑D grid map with WASD controls, rendered as distance-shaded wall slices via SDL2.
 
-A small, self-contained demo written in **pure C** — no external libraries,
-just the standard library and POSIX. Part of the [Corg-Labs](https://github.com/Corg-Labs)
-collection of single-file C programs.
+One ray per screen column steps through the map until it hits a wall; the distance determines the projected wall height and its brightness. No GPU, no textures, no Z-buffer — just ray-intersection math and a framebuffer.
 
 ---
 
-## How It Works
+# Features
 
-1. A ray is cast per screen column across the field of view
-2. Each ray steps forward until it hits a wall on the grid map
-3. Wall slice height is inverse to distance (with fisheye fix)
-4. Distance is mapped to a shading character ramp
+- Raycasting with DDA-style linear stepping
+- Fisheye correction via view-plane projection
+- Per-column wall slice rendering with distance-based shading
+- Solid ceiling and floor
+- WASD movement and rotation
+- 160 rays at 6 px per column — 960 × 640 window
+- True 24‑bit color rendering via SDL2 framebuffer
+- Keyboard and Ctrl-C quit handling
+- Written entirely in C
 
 ---
 
-## Tutorial
+# How It Works
 
-This tutorial walks through the core concepts and code in `caster.c` so you can understand exactly how a DOOM-style raycaster works — and adapt it yourself.
+For each of 160 screen columns, a ray is cast from the player's position at an angle spread evenly across the 1.0-radian field of view. The ray steps forward in 0.04-unit increments until it hits a wall cell on the 16 × 12 tile map. The straight-line distance is corrected for fisheye by multiplying by `cos(ray_angle − view_dir)`, then projected to a wall height of `WIN_H / dist`. The wall slice is drawn as a coloured column with brightness linearly decreasing from full (close) to dark (at max range). The ceiling is navy and the floor is dark green.
 
-### 1. The Map and the World
+---
 
-The world is a 2-D grid of characters stored as a plain array of strings. A `#` is a solid wall; `.` is open space.
+# Tutorial / Rendering Pipeline
+
+## 1. The Tile Map
+
+The world is a 2‑D character grid:
 
 ```c
-static const char *MAP[]={
- "################",
- "#..............#",
- "#..##....####..#",
- /* ... */
- "################"};
-#define MH 12
+static const char *MAP[] = {
+    "################",
+    "#..............#",
+    "#..##....####..#",
+    /* ... */
+    "################"
+};
 #define MW 16
+#define MH 12
 ```
 
-`MH` and `MW` define the grid dimensions. The helper `wall()` looks up whether a given world-space coordinate lands on a wall:
+`#` is a solid wall; `.` is open space. The `wall()` helper checks if a world-space coordinate falls on a wall:
 
 ```c
-static int wall(double x,double y){
-    int ix=(int)x,iy=(int)y;
-    if(ix<0||iy<0||ix>=MW||iy>=MH) return 1;
-    return MAP[iy][ix]=='#';
+static int wall(double x, double y) {
+    int ix = (int)x, iy = (int)y;
+    if (ix < 0 || iy < 0 || ix >= MW || iy >= MH) return 1;
+    return MAP[iy][ix] == '#';
 }
 ```
 
-Out-of-bounds coordinates are treated as walls so the player can never escape the map.
-
-### 2. Player State and the Frame Buffer
-
-The player is represented by a position `(px, py)` and a look direction angle `dir` (in radians). The screen is `W×H` characters wide and tall:
-
-```c
-#define W 90
-#define H 38
-
-double px=2.5,py=2.5,dir=0;
-static char buf[H][W+1];
-```
-
-`buf` is a 2-D character array that is filled column by column each frame and then printed in one pass. Writing to a buffer first avoids flickering from partial screen updates.
-
-### 3. Reading Input Without Blocking
-
-The terminal is switched into raw, non-blocking mode so `read()` returns immediately whether or not a key is pressed:
-
-```c
-static void raw_on(void){ tcgetattr(0,&orig); struct termios t=orig;
-    t.c_lflag&=~(ICANON|ECHO); tcsetattr(0,TCSANOW,&t);
-    fcntl(0,F_SETFL,fcntl(0,F_GETFL)|O_NONBLOCK); }
-```
-
-In the game loop, keys are drained with a `while(read(...)==1)` loop. `a`/`d` rotate the direction angle; `w`/`s` move along the current direction, checking `wall()` independently on each axis to allow sliding along walls:
-
-```c
-else if(c=='w'){ double nx=px+cos(dir)*0.2,ny=py+sin(dir)*0.2;
-    if(!wall(nx,py))px=nx; if(!wall(px,ny))py=ny; }
-```
-
-### 4. Casting Rays Across the Field of View
-
-One ray is cast for every screen column. The ray angle is spread evenly across the horizontal field of view (`fov = 1.0` radian):
-
-```c
-for(int col=0;col<W;col++){
-    double ra=dir-fov/2+fov*col/W;
-    double dist=0; int hit=0;
-    double sx=cos(ra),sy=sin(ra);
-    while(dist<20&&!hit){ dist+=0.05; if(wall(px+sx*dist,py+sy*dist))hit=1; }
-```
-
-Each ray steps in increments of 0.05 world units along its direction until it strikes a wall or exceeds the maximum range of 20 units.
-
-### 5. The Fisheye Correction
-
-Naively using the straight-line ray distance produces a "fisheye" bulge because peripheral rays travel farther to reach the same wall. Projecting back onto the view plane fixes it:
-
-```c
-dist*=cos(ra-dir);   /* fisheye fix */
-```
-
-Multiplying by the cosine of the angular offset between the ray and the viewing direction converts slant distance to perpendicular (planar) distance, giving correct, undistorted perspective.
-
-### 6. Projecting the Wall Slice
-
-Perpendicular distance is inversely proportional to apparent wall height — close walls look tall, far walls look short:
-
-```c
-int h=(int)(H/ (dist+0.0001));
-if(h>H)h=H;
-int top=(H-h)/2, bot=top+h;
-```
-
-The tiny epsilon `0.0001` prevents a division-by-zero when `dist` is essentially zero. `top` and `bot` mark the vertical span of the wall slice, centred on screen.
-
-### 7. Shading and Filling the Column
-
-Distance is mapped to an index into a ten-character gradient string to fake lighting — nearer walls use denser characters, far walls use sparser ones:
-
-```c
-const char *grad="@%#*+=-:. ";
-int shade=(int)(dist*0.9); if(shade>9)shade=9; if(shade<0)shade=0;
-for(int y=0;y<H;y++){
-    char ch;
-    if(y<top) ch=' ';
-    else if(y>=bot) ch=(y> (H*3/4))?'.':',';
-    else ch=grad[shade];
-    buf[y][col]=ch;
-}
-```
-
-Pixels above the wall slice are blank sky (` `). Pixels below are floor — `,` near the camera and `.` farther away, splitting at three-quarters of the screen height. The finished buffer is flushed to the terminal once per frame with `\033[H` (cursor-home) so the previous frame is overwritten in place.
+Out-of-bounds coordinates are treated as walls.
 
 ---
 
-## Build
+## 2. Player State
+
+The player has a position and a viewing direction:
+
+```c
+double px = 2.5, py = 2.5, dir = 0;
+```
+
+`W`/`S` move along the current direction; `A`/`D` rotate. Movement checks each axis independently so the player slides along walls:
+
+```c
+case SDLK_w: {
+    double nx = px + cos(dir) * 0.2;
+    double ny = py + sin(dir) * 0.2;
+    if (!wall(nx, py)) px = nx;
+    if (!wall(px, ny)) py = ny;
+    break;
+}
+```
+
+---
+
+## 3. Raycasting Loop
+
+One ray per screen column, spread across the field of view:
+
+```c
+for (int col = 0; col < W; col++) {
+    double ra = dir - FOV / 2.0 + FOV * col / (double)W;
+    double sx = cos(ra), sy = sin(ra);
+
+    double dist = 0;
+    while (dist < MAX_DIST) {
+        dist += STEP;
+        if (wall(px + sx * dist, py + sy * dist)) break;
+    }
+```
+
+Each ray steps in 0.04-unit increments along its direction until a wall or the 20-unit max range. A finer step gives better accuracy but costs more iterations.
+
+---
+
+## 4. Fisheye Correction
+
+Naive ray distance produces a bulging effect because peripheral rays travel farther. Projecting onto the view plane corrects it:
+
+```c
+dist *= cos(ra - dir);
+```
+
+Multiplying by the cosine of the angular offset converts slant (radial) distance to perpendicular (planar) distance.
+
+---
+
+## 5. Wall Projection and Shading
+
+Corrected distance is inversely proportional to wall height:
+
+```c
+int wall_h = (int)(WIN_H / dist);
+if (wall_h > WIN_H) wall_h = WIN_H;
+
+int ceiling = (WIN_H - wall_h) / 2;
+int base = ceiling + wall_h;
+```
+
+The brightness of the wall slice decreases linearly with distance:
+
+```c
+float shade = 1.0f - fminf((float)dist / MAX_DIST, 1.0f);
+Uint8 c = (Uint8)(shade * 230 + 25);
+Uint32 col_wall = SDL_MapRGB(fmt, c, (Uint8)(c * 0.7f), (Uint8)(c * 0.5f));
+```
+
+| Distance | Shade | RGB (approx) | Visual   |
+|----------|-------|--------------|----------|
+| 0        | 1.0   | 255, 178, 128| Bright   |
+| 10       | 0.5   | 140, 98, 70  | Mid      |
+| 20       | 0.0   | 25, 17, 12   | Dark     |
+
+---
+
+## 6. Column Rendering
+
+Each column of `COL_W` pixels is filled with the appropriate colour — ceiling, wall, or floor:
+
+```c
+for (int y = 0; y < WIN_H; y++) {
+    Uint32 color;
+    if (y < ceiling)       color = col_ceil;
+    else if (y >= base)    color = col_floor;
+    else                   color = col_wall;
+    for (int px = x_start; px < x_end; px++)
+        pixels[y * pitch + px] = color;
+}
+```
+
+The ceiling is a solid navy (30, 30, 50); the floor is dark green (15, 25, 15).
+
+---
+
+## 7. Controls and Frame Timing
+
+Input is polled via SDL events. The frame rate is capped at ~40 fps:
+
+```c
+Uint32 elapsed = SDL_GetTicks() - frame_start;
+if (elapsed < 25) SDL_Delay(25 - elapsed);
+```
+
+---
+
+# Build
 
 ```
-gcc caster.c -o caster -lm
+git clone <this-repo>
+cd Doom-Style-Raycaster
+make
 ```
 
-## Run
+Or manually:
+
+```
+gcc caster.c -o caster -lm $(sdl2-config --cflags --libs)
+```
+
+**Dependencies:** SDL2 and a C compiler (`gcc`/`clang`).
+
+Install SDL2 via Homebrew:
+
+```
+brew install sdl2
+```
+
+Or apt:
+
+```
+sudo apt install libsdl2-dev
+```
+
+---
+
+# Run
 
 ```
 ./caster
 ```
 
-## Controls
+Controls:
+- **W** — move forward
+- **S** — move backward
+- **A** — turn left
+- **D** — turn right
+- **ESC** or **Q** — quit
+- **Ctrl-C** — quit (fallback)
 
-**W/S** move, **A/D** turn, **q** to quit.
+---
+
+# Customizing
+
+Edit constants at the top of `caster.c`:
+
+- `W` — number of rays (higher = smoother, slower)
+- `COL_W` — pixel width per column
+- `FOV` — field of view in radians
+- `STEP` — ray marching increment (smaller = more accurate)
+- `MAX_DIST` — maximum render distance
+- Map — edit `MAP[]` to design your own level
+- Ceiling, floor, and wall colours
+
+---
+
+# Concepts Practiced
+
+- Ray-casting with linear stepping against a 2‑D grid
+- View-plane projection for fisheye correction
+- Inverse-distance wall height projection
+- Distance-based shading (linear brightness falloff)
+- Axis-independent collision detection for wall sliding
+- SDL2 surface/pixel-buffer graphics
+- Real-time animation with frame-rate capping
+- Event-driven keyboard input
+
+---
+
+# Dependencies
+
+- `SDL.h` — window management, pixel buffer, input
+- `stdio.h` — stderr diagnostics
+- `stdlib.h` — `NULL`
+- `string.h` — `memset`
+- `math.h` — `cos`, `sin`, `fmin`
+- `signal.h` — `SIGINT` handler
